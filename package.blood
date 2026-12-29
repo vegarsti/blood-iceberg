@@ -1,0 +1,23 @@
+Package {
+    name: "blood_iceberg"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "bi_last_error",
+            "bi_http_get",
+            "bi_s3_get_*",
+        ]
+        common: Link {
+            c_sources: ["c/iceberg_curl.c"]
+            libs: ["curl"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+        linux: Link {
+            c_flags: ["-I/usr/local/include"]
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+        }
+    }
+}

@@ -1,0 +1,474 @@
+namespace blood_iceberg.catalog;
+
+// Pure-Blood, zero-capability, sans-I/O Apache Iceberg REST metadata,
+// manifest-list, manifest entry, and column-bound pruning engine.
+
+@derive(Eq, Show)
+pub enum IcebergError {
+    Avro { err: blood_iceberg.avro.AvroError }
+    Invalid { msg: str }
+    Http { status: i32, msg: str }
+    Unsupported { msg: str }
+}
+
+pub struct SchemaField {
+    pub id: i64
+    pub name: str
+    pub required: bool
+}
+
+pub struct VendedCredentials {
+    pub endpoint: str
+    pub aws_region: str
+    pub access_key: str
+    pub secret_key: str
+    pub session_token: str
+}
+
+pub struct SnapshotPlan {
+    pub snapshot_id: i64
+    pub schema_id: i64
+    pub manifest_list_uri: str
+    pub schema_fields: Vec<SchemaField>
+    pub creds: VendedCredentials
+}
+
+pub fn SnapshotPlan.find_field_id(plan: SnapshotPlan, name: str) -> Option<i64> {
+    for i in 0..plan.schema_fields.len() {
+        if plan.schema_fields[i].name == name {
+            return .Some(plan.schema_fields[i].id)
+        }
+    }
+    .None
+}
+
+pub struct ManifestFileEntry {
+    pub manifest_path: str
+    pub content: i64 // 0 = DATA, 1 = DELETES
+    pub added_files_count: i64
+    pub existing_files_count: i64
+    pub partition_spec_id: i64
+}
+
+pub struct DataFileEntry {
+    pub file_path: str
+    pub file_format: str
+    pub content: i64 // 0 = DATA, 1 = POSITION_DELETES, 2 = EQUALITY_DELETES
+    pub record_count: i64
+    pub file_size_in_bytes: i64
+    pub lower_bounds: Map<i64, Vec<u8>>
+    pub upper_bounds: Map<i64, Vec<u8>>
+}
+
+pub fn DataFileEntry.lower_bound_i64(entry: DataFileEntry, field_id: i64) -> Option<i64> {
+    if entry.lower_bounds.get_view(field_id) is .Some(raw) {
+        if raw.len() == 8 {
+            return .Some(std.bytes.load_i64_le(raw.view_of(), 0))
+        }
+    }
+    .None
+}
+
+pub fn DataFileEntry.upper_bound_i64(entry: DataFileEntry, field_id: i64) -> Option<i64> {
+    if entry.upper_bounds.get_view(field_id) is .Some(raw) {
+        if raw.len() == 8 {
+            return .Some(std.bytes.load_i64_le(raw.view_of(), 0))
+        }
+    }
+    .None
+}
+
+/// Extracts `overrides.prefix` or `defaults.prefix` from an Iceberg REST
+/// `/v1/config` JSON response.
+pub fn extract_catalog_prefix(body: str) -> Option<str> {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if (root.opt_field("overrides") catch { std.json.Bad => .None }) is .Some(ov) {
+        if (ov.opt_str("prefix") catch { std.json.Bad => .None }) is .Some(p) {
+            if !p.is_empty() { return .Some(move p) }
+        }
+    }
+    if (root.opt_field("defaults") catch { std.json.Bad => .None }) is .Some(df) {
+        if (df.opt_str("prefix") catch { std.json.Bad => .None }) is .Some(p) {
+            if !p.is_empty() { return .Some(move p) }
+        }
+    }
+    .None
+}
+
+/// RFC 3986 path encoder preserving `/` while percent-encoding characters such
+/// as `=` in Iceberg Hive-style partition paths for strict AWS SigV4 signing.
+priv fn encode_s3_path_bytes(bytes: [u8]) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    let hex: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let unreserved = (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 45 // '-'
+            || b == 95 // '_'
+            || b == 46 // '.'
+            || b == 126 // '~'
+            || b == 47 // '/'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 15u8).to_u64()])
+        }
+    }
+    out.to_str() catch { std.Malformed => "invalid-s3-path" }
+}
+
+/// Converts an Iceberg `s3://` or `s3a://` object URI to a path-style HTTPS URL
+/// against `endpoint` with RFC 3986 percent-encoding for AWS SigV4.
+pub fn s3_uri_to_https_url(uri: str, endpoint: str) -> str fails { IcebergError } {
+    let ub: [u8] = uri
+    let start: u64 = if uri.starts_with("s3://") {
+        5u64
+    } else if uri.starts_with("s3a://") {
+        6u64
+    } else if uri.starts_with("https://") || uri.starts_with("http://") {
+        return uri.clone()
+    } else {
+        fail .Unsupported { msg: "unsupported Iceberg object URI: $uri" }
+    }
+    let clean_ep = if endpoint.ends_with("/") { endpoint[0..endpoint.len() - 1] } else { endpoint }
+    let encoded = encode_s3_path_bytes(ub[start..ub.len()])
+    "$clean_ep/$encoded"
+}
+
+/// Parses an Iceberg REST `loadTable` JSON response, extracting vended S3
+/// credentials, the pinned snapshot's `manifest-list` URI, and its schema fields.
+pub fn parse_table_response(
+    body: str,
+    snapshot_id_override: Option<i64>,
+) -> SnapshotPlan fails { IcebergError } {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let endpoint = ""
+    let aws_region = "auto"
+    let access_key = ""
+    let secret_key = ""
+    let session_token = ""
+
+    if (root.opt_field("config") catch { std.json.Bad => .None }) is .Some(cfg_c) {
+        if (cfg_c.opt_str("s3.endpoint") catch { std.json.Bad => .None }) is .Some(v) { endpoint = move v }
+        if (cfg_c.opt_str("s3.region") catch { std.json.Bad => .None }) is .Some(v) { if !v.is_empty() { aws_region = move v } }
+        if (cfg_c.opt_str("s3.access-key-id") catch { std.json.Bad => .None }) is .Some(v) { access_key = move v }
+        if (cfg_c.opt_str("s3.secret-access-key") catch { std.json.Bad => .None }) is .Some(v) { secret_key = move v }
+        if (cfg_c.opt_str("s3.session-token") catch { std.json.Bad => .None }) is .Some(v) { session_token = move v }
+    }
+    if (root.opt_field("storage-credentials") catch { std.json.Bad => .None }) is .Some(sc_arr) {
+        let sc_cur = sc_arr
+        if (sc_cur.next_elem() catch { std.json.Bad => .None }) is .Some(sc0) {
+            if (sc0.opt_field("config") catch { std.json.Bad => .None }) is .Some(sc_cfg) {
+                if (sc_cfg.opt_str("s3.endpoint") catch { std.json.Bad => .None }) is .Some(v) { if !v.is_empty() { endpoint = move v } }
+                if (sc_cfg.opt_str("s3.region") catch { std.json.Bad => .None }) is .Some(v) { if !v.is_empty() { aws_region = move v } }
+                if (sc_cfg.opt_str("s3.access-key-id") catch { std.json.Bad => .None }) is .Some(v) { if !v.is_empty() { access_key = move v } }
+                if (sc_cfg.opt_str("s3.secret-access-key") catch { std.json.Bad => .None }) is .Some(v) { if !v.is_empty() { secret_key = move v } }
+                if (sc_cfg.opt_str("s3.session-token") catch { std.json.Bad => .None }) is .Some(v) { if !v.is_empty() { session_token = move v } }
+            }
+        }
+    }
+    if endpoint.is_empty() || access_key.is_empty() || secret_key.is_empty() {
+        fail .Invalid { msg: "Iceberg REST response missing vended S3 storage credentials or endpoint" }
+    }
+
+    let meta = root.field("metadata") catch {
+        std.json.Bad => fail .Invalid { msg: "Iceberg REST response missing metadata" }
+    }
+    let snap_id: i64 = match snapshot_id_override {
+        .Some(sid) => sid
+        .None => {
+            let sid_c = meta.field("current-snapshot-id") catch {
+                std.json.Bad => fail .Invalid { msg: "Iceberg table has no current-snapshot-id" }
+            }
+            let sid = sid_c.as_i64() catch {
+                std.json.Bad => fail .Invalid { msg: "Iceberg current-snapshot-id is not an integer" }
+            }
+            if sid < 0 { fail .Invalid { msg: "Iceberg table has no current snapshot" } }
+            sid
+        }
+    }
+
+    let manifest_list_uri = ""
+    let snap_schema_id: i64 = -1
+    let snaps_c = meta.field("snapshots") catch {
+        std.json.Bad => fail .Invalid { msg: "Iceberg metadata missing snapshots array" }
+    }
+    let scur = snaps_c
+    loop () {
+        let elem = scur.next_elem() catch {
+            std.json.Bad => fail .Invalid { msg: "invalid Iceberg snapshots array" }
+        }
+        let .Some(sc) = elem else { break }
+        let id = (sc.opt_i64("snapshot-id") catch { std.json.Bad => .None }) ?? -1i64
+        if id == snap_id {
+            manifest_list_uri = (sc.opt_str("manifest-list") catch { std.json.Bad => .None }) ?? ""
+            snap_schema_id = (sc.opt_i64("schema-id") catch { std.json.Bad => .None }) ?? -1i64
+            break
+        }
+        continue()
+    }
+    if manifest_list_uri.is_empty() {
+        fail .Invalid { msg: "Iceberg snapshot $snap_id not found or missing manifest-list" }
+    }
+
+    let target_schema_id = if snap_schema_id >= 0 {
+        snap_schema_id
+    } else {
+        (meta.opt_i64("current-schema-id") catch { std.json.Bad => .None }) ?? 0i64
+    }
+    let schema_fields: Vec<SchemaField> = []
+    if (meta.opt_field("schemas") catch { std.json.Bad => .None }) is .Some(schemas_c) {
+        let shcur = schemas_c
+        loop () {
+            let selem = shcur.next_elem() catch { std.json.Bad => break }
+            let .Some(sh) = selem else { break }
+            let sh_id = (sh.opt_i64("schema-id") catch { std.json.Bad => .None }) ?? -1i64
+            if sh_id == target_schema_id {
+                if (sh.opt_field("fields") catch { std.json.Bad => .None }) is .Some(farr) {
+                    let fcur = farr
+                    loop () {
+                        let fe = fcur.next_elem() catch { std.json.Bad => break }
+                        let .Some(fobj) = fe else { break }
+                        let fname = (fobj.opt_str("name") catch { std.json.Bad => .None }) ?? ""
+                        let fid = (fobj.opt_i64("id") catch { std.json.Bad => .None }) ?? -1i64
+                        let req = fobj.bool_or("required", false) catch { std.json.Bad => false }
+                        if !fname.is_empty() && fid >= 0 {
+                            schema_fields.push(SchemaField { id: fid, name: move fname, required: req })
+                        }
+                        continue()
+                    }
+                }
+                break
+            }
+            continue()
+        }
+    }
+
+    SnapshotPlan {
+        snapshot_id: snap_id,
+        schema_id: target_schema_id,
+        manifest_list_uri: move manifest_list_uri,
+        schema_fields: move schema_fields,
+        creds: VendedCredentials {
+            endpoint: move endpoint,
+            aws_region: move aws_region,
+            access_key: move access_key,
+            secret_key: move secret_key,
+            session_token: move session_token,
+        },
+    }
+}
+
+priv fn extract_bounds_map(
+    fields: [(str, blood_iceberg.avro.AvroVal)],
+    field_name: str,
+) -> Map<i64, Vec<u8>> {
+    let out: Map<i64, Vec<u8>> = Map.new()
+    let .Some(val) = blood_iceberg.avro.avro_rec_get(fields, field_name) else { return move out }
+    if val is .Array { items } {
+        for i in 0..items.len() {
+            if items[i] is .Record { fields: kv } {
+                if blood_iceberg.avro.avro_rec_i64(kv.view_of(), "key") is .Some(fid) {
+                    if blood_iceberg.avro.avro_rec_bytes(kv.view_of(), "value") is .Some(raw) {
+                        out.insert(fid, move raw)
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Parses an Iceberg manifest-list Avro OCF into live manifest file entries.
+/// Fails with `IcebergError.Unsupported` if non-empty delete manifests exist.
+pub fn parse_manifest_list(ocf_bytes: [u8]) -> Vec<ManifestFileEntry> fails { IcebergError } {
+    let records = blood_iceberg.avro.read_avro_ocf(ocf_bytes) catch {
+        err => fail .Avro { err }
+    }
+    let out: Vec<ManifestFileEntry> = []
+    for i in 0..records.len() {
+        if records[i] is .Record { fields } {
+            let content = blood_iceberg.avro.avro_rec_i64(fields.view_of(), "content") ?? 0i64
+            let added = blood_iceberg.avro.avro_rec_i64(fields.view_of(), "added_files_count") ?? 1i64
+            let existing = blood_iceberg.avro.avro_rec_i64(fields.view_of(), "existing_files_count") ?? 0i64
+            let spec_id = blood_iceberg.avro.avro_rec_i64(fields.view_of(), "partition_spec_id") ?? 0i64
+            if content != 0 {
+                if added + existing > 0 {
+                    fail .Unsupported { msg: "Iceberg delete manifests are not supported" }
+                }
+                continue
+            }
+            if added + existing == 0 { continue }
+            if blood_iceberg.avro.avro_rec_str(fields.view_of(), "manifest_path") is .Some(mp) {
+                if !mp.is_empty() {
+                    out.push(ManifestFileEntry {
+                        manifest_path: move mp,
+                        content,
+                        added_files_count: added,
+                        existing_files_count: existing,
+                        partition_spec_id: spec_id,
+                    })
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Parses an Iceberg data manifest Avro OCF into live (non-DELETED) data files
+/// with their per-column `lower_bounds` and `upper_bounds`.
+pub fn parse_manifest_entries(ocf_bytes: [u8]) -> Vec<DataFileEntry> fails { IcebergError } {
+    let entries = blood_iceberg.avro.read_avro_ocf(ocf_bytes) catch {
+        err => fail .Avro { err }
+    }
+    let out: Vec<DataFileEntry> = []
+    for ei in 0..entries.len() {
+        if entries[ei] is .Record { fields: ef } {
+            let status = blood_iceberg.avro.avro_rec_i64(ef.view_of(), "status") ?? 0i64
+            if status == 2 { continue } // DELETED
+            if blood_iceberg.avro.avro_rec_get(ef.view_of(), "data_file") is .Some(dfv) {
+                if dfv is .Record { fields: df } {
+                    let content = blood_iceberg.avro.avro_rec_i64(df.view_of(), "content") ?? 0i64
+                    if content != 0 {
+                        fail .Unsupported { msg: "Iceberg delete data files are not supported" }
+                    }
+                    if blood_iceberg.avro.avro_rec_str(df.view_of(), "file_path") is .Some(fp) {
+                        if !fp.is_empty() {
+                            let fmt = blood_iceberg.avro.avro_rec_str(df.view_of(), "file_format") ?? "PARQUET"
+                            let rec_cnt = blood_iceberg.avro.avro_rec_i64(df.view_of(), "record_count") ?? 0i64
+                            let fsize = blood_iceberg.avro.avro_rec_i64(df.view_of(), "file_size_in_bytes") ?? 0i64
+                            let lb = extract_bounds_map(df.view_of(), "lower_bounds")
+                            let ub = extract_bounds_map(df.view_of(), "upper_bounds")
+                            out.push(DataFileEntry {
+                                file_path: move fp,
+                                file_format: move fmt,
+                                content,
+                                record_count: rec_cnt,
+                                file_size_in_bytes: fsize,
+                                lower_bounds: move lb,
+                                upper_bounds: move ub,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Filters `entries` to files whose `[lower_bound, upper_bound]` on `field_id`
+/// overlaps `[min_inclusive, max_exclusive)` (e.g., microsecond Iceberg
+/// `timestamp` / `timestamptz` or `long` columns). Files missing bounds are kept.
+pub fn prune_data_files_i64_range(
+    entries: [DataFileEntry],
+    field_id: i64,
+    min_inclusive: i64,
+    max_exclusive: i64,
+) -> Vec<DataFileEntry> {
+    let kept: Vec<DataFileEntry> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.upper_bound_i64(field_id) is .Some(u) && u < min_inclusive { continue }
+        if e.lower_bound_i64(field_id) is .Some(l) && l >= max_exclusive { continue }
+        kept.push(e.clone())
+    }
+    move kept
+}
+
+test "s3_uri_to_https_url percent-encodes partition '=' for SigV4" {
+    let url = s3_uri_to_https_url(
+        "s3://bucket/data/__ingest_ts_day=2026-12-27/file.parquet",
+        "https://acct.r2.cloudflarestorage.com/",
+    )?
+    assert url == "https://acct.r2.cloudflarestorage.com/bucket/data/__ingest_ts_day%3D2026-12-27/file.parquet"
+}
+
+test "extract_catalog_prefix prefers overrides over defaults" {
+    assert extract_catalog_prefix("{\"defaults\":{\"prefix\":\"def\"},\"overrides\":{\"prefix\":\"ovr\"}}") == .Some("ovr")
+    assert extract_catalog_prefix("{\"defaults\":{\"prefix\":\"def\"}}") == .Some("def")
+    assert extract_catalog_prefix("{}") == .None
+}
+
+test "parse_table_response extracts vended credentials, snapshot, and schema fields" {
+    let body = "{\"config\":{\"s3.endpoint\":\"https://r2.example.com\",\"s3.region\":\"auto\"},\"storage-credentials\":[{\"config\":{\"s3.access-key-id\":\"AK\",\"s3.secret-access-key\":\"SK\",\"s3.session-token\":\"ST\"}}],\"metadata\":{\"current-snapshot-id\":42,\"current-schema-id\":2,\"snapshots\":[{\"snapshot-id\":42,\"schema-id\":2,\"manifest-list\":\"s3://wh/metadata/snap-42.avro\"}],\"schemas\":[{\"schema-id\":2,\"fields\":[{\"id\":1,\"name\":\"request_id\",\"required\":true},{\"id\":3,\"name\":\"event_timestamp\",\"required\":true}]}]}}"
+    let plan = parse_table_response(body, .None)?
+    assert plan.snapshot_id == 42
+    assert plan.schema_id == 2
+    assert plan.manifest_list_uri == "s3://wh/metadata/snap-42.avro"
+    assert plan.creds.endpoint == "https://r2.example.com"
+    assert plan.creds.access_key == "AK"
+    assert plan.creds.session_token == "ST"
+    assert plan.find_field_id("event_timestamp") == .Some(3)
+    assert plan.find_field_id("missing") == .None
+}
+
+test "parse_manifest_entries and prune_data_files_i64_range filter by bounds" {
+    let schema = "{\"type\":\"record\",\"name\":\"manifest_entry\",\"fields\":[{\"name\":\"status\",\"type\":\"int\"},{\"name\":\"data_file\",\"type\":{\"type\":\"record\",\"name\":\"r2\",\"fields\":[{\"name\":\"content\",\"type\":\"int\"},{\"name\":\"file_path\",\"type\":\"string\"},{\"name\":\"file_format\",\"type\":\"string\"},{\"name\":\"record_count\",\"type\":\"long\"},{\"name\":\"file_size_in_bytes\",\"type\":\"long\"},{\"name\":\"lower_bounds\",\"type\":[\"null\",{\"type\":\"array\",\"items\":{\"type\":\"record\",\"name\":\"k119_v120\",\"fields\":[{\"name\":\"key\",\"type\":\"int\"},{\"name\":\"value\",\"type\":\"bytes\"}]}}]},{\"name\":\"upper_bounds\",\"type\":[\"null\",{\"type\":\"array\",\"items\":\"k119_v120\"}]}]}}]}"
+    let blk = std.bytes.Bytes.new()
+
+    // Entry 0: live file covering [100, 200] -> overlaps [150, 250)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1i64) // status = ADDED
+    blood_iceberg.avro.test_push_zigzag(mut blk, 0i64) // content = DATA
+    blood_iceberg.avro.test_push_avro_str(mut blk, "s3://wh/data/hit.parquet")
+    blood_iceberg.avro.test_push_avro_str(mut blk, "PARQUET")
+    blood_iceberg.avro.test_push_zigzag(mut blk, 10i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1024i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1i64) // lower_bounds non-null
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1i64) // array len 1
+    blood_iceberg.avro.test_push_zigzag(mut blk, 3i64) // field_id = 3
+    let b100 = std.bytes.Bytes.new(); b100.push_u64_le(100u64)
+    blood_iceberg.avro.test_push_avro_bytes(mut blk, b100.view_of())
+    blood_iceberg.avro.test_push_zigzag(mut blk, 0i64) // end array
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1i64) // upper_bounds non-null
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 3i64)
+    let b200 = std.bytes.Bytes.new(); b200.push_u64_le(200u64)
+    blood_iceberg.avro.test_push_avro_bytes(mut blk, b200.view_of())
+    blood_iceberg.avro.test_push_zigzag(mut blk, 0i64)
+
+    // Entry 1: live file covering [10, 50] -> pruned out!
+    blood_iceberg.avro.test_push_zigzag(mut blk, 0i64) // status = EXISTING
+    blood_iceberg.avro.test_push_zigzag(mut blk, 0i64)
+    blood_iceberg.avro.test_push_avro_str(mut blk, "s3://wh/data/old.parquet")
+    blood_iceberg.avro.test_push_avro_str(mut blk, "PARQUET")
+    blood_iceberg.avro.test_push_zigzag(mut blk, 5i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 512i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 3i64)
+    let b10 = std.bytes.Bytes.new(); b10.push_u64_le(10u64)
+    blood_iceberg.avro.test_push_avro_bytes(mut blk, b10.view_of())
+    blood_iceberg.avro.test_push_zigzag(mut blk, 0i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 3i64)
+    let b50 = std.bytes.Bytes.new(); b50.push_u64_le(50u64)
+    blood_iceberg.avro.test_push_avro_bytes(mut blk, b50.view_of())
+    blood_iceberg.avro.test_push_zigzag(mut blk, 0i64)
+
+    // Entry 2: DELETED file -> skipped!
+    blood_iceberg.avro.test_push_zigzag(mut blk, 2i64) // status = DELETED
+    blood_iceberg.avro.test_push_zigzag(mut blk, 0i64)
+    blood_iceberg.avro.test_push_avro_str(mut blk, "s3://wh/data/deleted.parquet")
+    blood_iceberg.avro.test_push_avro_str(mut blk, "PARQUET")
+    blood_iceberg.avro.test_push_zigzag(mut blk, 1i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 100i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 0i64)
+    blood_iceberg.avro.test_push_zigzag(mut blk, 0i64)
+
+    let ocf = blood_iceberg.avro.test_build_ocf(schema, "zstandard", 3i64, blk.view_of())
+    let live = parse_manifest_entries(ocf.view_of())?
+    assert live.len() == 2
+    let pruned = prune_data_files_i64_range(live.view_of(), 3, 150, 250)
+    assert pruned.len() == 1
+    assert pruned[0].file_path == "s3://wh/data/hit.parquet"
+    assert pruned[0].record_count == 10
+}

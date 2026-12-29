@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: "0.0.25"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang and libcurl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libcurl4-openssl-dev
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | BLOOD_VERSION="$BLOOD_VERSION" sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, and test Blood
+        run: |
+          blood load .
+          blood check
+          blood lint
+          blood test

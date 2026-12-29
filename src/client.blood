@@ -1,0 +1,259 @@
+namespace blood_iceberg.client;
+
+// High-level Apache Iceberg REST Catalog client:
+//   - Discovers `/v1/config` prefix
+//   - Requests vended S3 credentials (`X-Iceberg-Access-Delegation: vended-credentials`)
+//   - Fetches manifest-list + 32-way HTTP/2 parallel data manifests
+//   - Parses Avro OCF manifests in parallel across CPU cores (`std.tasks`)
+//   - Streams matching data files in bounded HTTP/2 waves (freeing each buffer immediately)
+
+pub struct CatalogConfig {
+    pub catalog_uri: str
+    pub warehouse: str
+    pub catalog_namespace: str
+    pub table: str
+    pub bearer_token: str
+    pub snapshot_id: Option<i64>
+    pub manifest_concurrency: i32
+}
+
+pub struct R2CatalogSpec {
+    pub account_id: str
+    pub bucket: str
+    pub catalog_namespace: str
+    pub table: str
+    pub bearer_token: str
+    pub snapshot_id: Option<i64>
+}
+
+/// Convenience constructor for Cloudflare R2 Data Catalog Iceberg REST endpoints.
+pub fn CatalogConfig.r2_data_catalog(spec: R2CatalogSpec) -> CatalogConfig {
+    CatalogConfig {
+        catalog_uri: "https://catalog.cloudflarestorage.com/${spec.account_id}/${spec.bucket}",
+        warehouse: "${spec.account_id}_${spec.bucket}",
+        catalog_namespace: spec.catalog_namespace.clone(),
+        table: spec.table.clone(),
+        bearer_token: spec.bearer_token.clone(),
+        snapshot_id: spec.snapshot_id,
+        manifest_concurrency: 32i32,
+    }
+}
+
+pub struct PlannedSnapshot {
+    pub plan: blood_iceberg.catalog.SnapshotPlan
+    pub data_files: Vec<blood_iceberg.catalog.DataFileEntry>
+}
+
+/// Loads table metadata, fetches all live data manifests over HTTP/2 `curl_multi`,
+/// and parses Avro OCF manifests in parallel into sorted `DataFileEntry` records.
+pub fn plan_snapshot(
+    cfg: CatalogConfig,
+) -> PlannedSnapshot needs { blood_iceberg.http_s3.IcebergHttp, std.tasks.Tasks } fails { blood_iceberg.catalog.IcebergError } {
+    if cfg.bearer_token.trim().is_empty() {
+        fail .Invalid { msg: "Iceberg REST bearer_token must be non-empty" }
+    }
+    let clean_uri = if cfg.catalog_uri.ends_with("/") {
+        cfg.catalog_uri[0..cfg.catalog_uri.len() - 1]
+    } else {
+        cfg.catalog_uri
+    }
+
+    // 1. Discover Iceberg REST config prefix
+    let cfg_url = "$clean_uri/v1/config?warehouse=${cfg.warehouse}"
+    let (cfg_status, cfg_body) = blood_iceberg.http_s3.http_get_text(cfg_url, cfg.bearer_token, "")
+    if cfg_status < 200 || cfg_status >= 300 {
+        fail .Http { status: cfg_status, msg: "Iceberg REST /v1/config failed" }
+    }
+    let table_url = match blood_iceberg.catalog.extract_catalog_prefix(cfg_body) {
+        .Some(prefix) => "$clean_uri/v1/$prefix/namespaces/${cfg.catalog_namespace}/tables/${cfg.table}"
+        .None => "$clean_uri/v1/namespaces/${cfg.catalog_namespace}/tables/${cfg.table}"
+    }
+
+    // 2. Load table metadata + vended credentials
+    let (tbl_status, tbl_body) = blood_iceberg.http_s3.http_get_text(
+        table_url,
+        cfg.bearer_token,
+        "X-Iceberg-Access-Delegation: vended-credentials",
+    )
+    if tbl_status < 200 || tbl_status >= 300 {
+        fail .Http { status: tbl_status, msg: "Iceberg REST loadTable failed" }
+    }
+    let plan = blood_iceberg.catalog.parse_table_response(tbl_body, cfg.snapshot_id)?
+
+    // 3. Fetch & parse manifest-list Avro OCF
+    let ml_url = blood_iceberg.catalog.s3_uri_to_https_url(plan.manifest_list_uri, plan.creds.endpoint)?
+    let ml_bytes = blood_iceberg.http_s3.s3_get_bytes(blood_iceberg.http_s3.S3GetArgs {
+        url: move ml_url,
+        access_key: plan.creds.access_key.clone(),
+        secret_key: plan.creds.secret_key.clone(),
+        session_token: plan.creds.session_token.clone(),
+        aws_region: plan.creds.aws_region.clone(),
+    })?
+    let manifests = blood_iceberg.catalog.parse_manifest_list(ml_bytes.view_of())?
+
+    // 4. Fetch all data manifests concurrently via HTTP/2 curl_multi
+    let m_batch = blood_iceberg.http_s3.S3GetBatch.new(cfg.manifest_concurrency)?
+    for mi in 0..manifests.len() {
+        let m_url = blood_iceberg.catalog.s3_uri_to_https_url(manifests[mi].manifest_path, plan.creds.endpoint) catch {
+            err => {
+                m_batch.close()
+                fail err
+            }
+        }
+        let _ = m_batch.enqueue(blood_iceberg.http_s3.S3GetArgs {
+            url: move m_url,
+            access_key: plan.creds.access_key.clone(),
+            secret_key: plan.creds.secret_key.clone(),
+            session_token: plan.creds.session_token.clone(),
+            aws_region: plan.creds.aws_region.clone(),
+        })
+    }
+    let _ = m_batch.run()
+
+    let manifest_bufs: Vec<Vec<u8>> = Vec.with_capacity(manifests.len())
+    let fetch_err: Option<(i32, str)> = .None
+    for mi in 0..manifests.len() {
+        let (st, buf) = m_batch.take_item(mi.to_i64())
+        if st < 200 || st >= 300 {
+            fetch_err = .Some((st, "Iceberg manifest GET failed"))
+            break
+        }
+        manifest_bufs.push(move buf)
+    }
+    m_batch.close()
+    if fetch_err is .Some((st, msg)) {
+        fail .Http { status: st, msg: move msg }
+    }
+
+    // 5. Parse all Avro OCF manifests in parallel across CPU cores
+    let parsed: Vec<Result<Vec<blood_iceberg.catalog.DataFileEntry>, str>> = std.tasks.par_map_dynamic(
+        manifest_bufs.view_of(),
+        4u64,
+        { m_bytes =>
+            match try blood_iceberg.catalog.parse_manifest_entries(m_bytes.view_of()) {
+                .Ok(entries) => .Ok(move entries)
+                .Err(err) => .Err(std.text.show(err))
+            }
+        },
+    )
+
+    let data_files: Vec<blood_iceberg.catalog.DataFileEntry> = []
+    for pr in move parsed {
+        match move pr {
+            .Ok(entries) => {
+                for ei in 0..entries.len() {
+                    data_files.push(entries[ei].clone())
+                }
+            }
+            .Err(msg) => fail .Invalid { msg: move msg }
+        }
+    }
+    data_files.sort_unstable_by { a, b =>
+        let ba: [u8] = a.file_path
+        let bb: [u8] = b.file_path
+        let min_l = if ba.len() < bb.len() { ba.len() } else { bb.len() }
+        for k in 0..min_l {
+            if ba[k] < bb[k] { return .Less }
+            if ba[k] > bb[k] { return .Greater }
+        }
+        if ba.len() < bb.len() { .Less } else if ba.len() > bb.len() { .Greater } else { .Equal }
+    }
+
+    PlannedSnapshot { plan: move plan, data_files: move data_files }
+}
+
+/// Plans a snapshot and prunes its live data files against `[min_inclusive, max_exclusive)`
+/// on `field_name` (e.g., microsecond Iceberg `timestamp`/`timestamptz` or `long`).
+pub fn plan_snapshot_i64_range(
+    cfg: CatalogConfig,
+    field_name: str,
+    min_inclusive: i64,
+    max_exclusive: i64,
+) -> PlannedSnapshot needs { blood_iceberg.http_s3.IcebergHttp, std.tasks.Tasks } fails { blood_iceberg.catalog.IcebergError } {
+    let snap = plan_snapshot(cfg)?
+    let .Some(fid) = snap.plan.find_field_id(field_name) else {
+        fail .Invalid { msg: "Iceberg snapshot schema missing column: $field_name" }
+    }
+    let pruned = blood_iceberg.catalog.prune_data_files_i64_range(
+        snap.data_files.view_of(),
+        fid,
+        min_inclusive,
+        max_exclusive,
+    )
+    PlannedSnapshot { plan: move snap.plan, data_files: move pruned }
+}
+
+/// Streams `files` in bounded HTTP/2 `curl_multi` waves of `wave_size` (e.g. 4),
+/// invoking `on_file` for each downloaded buffer and freeing each buffer right after.
+pub fn stream_data_files(
+    creds: blood_iceberg.catalog.VendedCredentials,
+    files: [blood_iceberg.catalog.DataFileEntry],
+    wave_size: u64,
+    on_file: (blood_iceberg.catalog.DataFileEntry, [u8]) -> Result<(), str>,
+) needs { blood_iceberg.http_s3.IcebergHttp } fails { blood_iceberg.catalog.IcebergError } {
+    let wsize: u64 = if wave_size == 0 { 4u64 } else { wave_size }
+    let fi: u64 = 0
+    while fi < files.len() {
+        let wave_end = if fi + wsize < files.len() { fi + wsize } else { files.len() }
+        let wave_len = wave_end - fi
+        let batch = blood_iceberg.http_s3.S3GetBatch.new(wsize.to_i32())?
+        for wi in 0..wave_len {
+            let f_url = blood_iceberg.catalog.s3_uri_to_https_url(files[fi + wi].file_path, creds.endpoint) catch {
+                err => {
+                    batch.close()
+                    fail err
+                }
+            }
+            let _ = batch.enqueue(blood_iceberg.http_s3.S3GetArgs {
+                url: move f_url,
+                access_key: creds.access_key.clone(),
+                secret_key: creds.secret_key.clone(),
+                session_token: creds.session_token.clone(),
+                aws_region: creds.aws_region.clone(),
+            })
+        }
+        let _ = batch.run()
+        let wave_err: Option<blood_iceberg.catalog.IcebergError> = .None
+        for wi in 0..wave_len {
+            let (st, bytes) = batch.take_item(wi.to_i64())
+            if st < 200 || st >= 300 {
+                wave_err = .Some(.Http { status: st, msg: "Iceberg data file GET failed" })
+                break
+            }
+            match on_file(files[fi + wi], bytes.view_of()) {
+                .Ok(()) => {}
+                .Err(msg) => {
+                    wave_err = .Some(.Invalid { msg: move msg })
+                    break
+                }
+            }
+        }
+        batch.close()
+        if wave_err is .Some(err) {
+            fail err
+        }
+        fi = wave_end
+    }
+}
+
+test "CatalogConfig.r2_data_catalog constructs R2 warehouse URI and empty S3GetBatch links cleanly" {
+    let cfg = CatalogConfig.r2_data_catalog(R2CatalogSpec {
+        account_id: "acct123",
+        bucket: "facts-prod",
+        catalog_namespace: "analytics",
+        table: "events",
+        bearer_token: "tok",
+        snapshot_id: .Some(99i64),
+    })
+    assert cfg.catalog_uri == "https://catalog.cloudflarestorage.com/acct123/facts-prod"
+    assert cfg.warehouse == "acct123_facts-prod"
+    assert cfg.catalog_namespace == "analytics"
+    assert cfg.table == "events"
+    assert cfg.snapshot_id == .Some(99i64)
+
+    provide { blood_iceberg.http_s3.IcebergHttp } {
+        let batch = blood_iceberg.http_s3.S3GetBatch.new(4i32)?
+        assert batch.run() == 0
+        batch.close()
+    }
+}

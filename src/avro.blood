@@ -1,0 +1,523 @@
+namespace blood_iceberg.avro;
+
+// Pure-Blood, zero-capability, zero-unsafe schema-driven Apache Avro
+// Object Container File (OCF) reader supporting `null`, `deflate`, and
+// `zstandard` block codecs.
+
+@derive(Eq, Show)
+pub enum AvroError {
+    Invalid { msg: str }
+    Truncated { msg: str }
+    UnsupportedCodec { codec: str }
+}
+
+pub struct AvroField {
+    pub name: str
+    pub schema: AvroSchema
+}
+
+pub enum AvroSchema {
+    Null
+    Bool
+    Int
+    Long
+    Float
+    Double
+    Bytes
+    String
+    Fixed { size: u64 }
+    Enum
+    Array { item: Box<AvroSchema> }
+    Map { val: Box<AvroSchema> }
+    Union { branches: Vec<AvroSchema> }
+    Record { fields: Vec<AvroField> }
+}
+
+pub enum AvroVal {
+    Null
+    Bool { v: bool }
+    Int { v: i64 }
+    Float { v: f64 }
+    Bytes { v: Vec<u8> }
+    Str { v: str }
+    Array { items: Vec<AvroVal> }
+    Record { fields: Vec<(str, AvroVal)> }
+}
+
+pub fn avro_rec_get(fields: [(str, AvroVal)], name: str) -> Option<view AvroVal> {
+    for i in 0..fields.len() {
+        if fields[i].0 == name {
+            return .Some(fields[i].1)
+        }
+    }
+    .None
+}
+
+pub fn avro_rec_str(fields: [(str, AvroVal)], name: str) -> Option<str> {
+    if avro_rec_get(fields, name) is .Some(v) {
+        if v is .Str { v: s } {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn avro_rec_i64(fields: [(str, AvroVal)], name: str) -> Option<i64> {
+    if avro_rec_get(fields, name) is .Some(v) {
+        if v is .Int { v: n } {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn avro_rec_bytes(fields: [(str, AvroVal)], name: str) -> Option<Vec<u8>> {
+    if avro_rec_get(fields, name) is .Some(v) {
+        if v is .Bytes { v: bs } {
+            return .Some(bs.clone())
+        }
+    }
+    .None
+}
+
+pub fn parse_avro_schema(
+    c: std.json.Cursor,
+    mut named: Map<str, AvroSchema>,
+) -> AvroSchema fails { AvroError } {
+    let kind = c.kind() catch {
+        std.json.Bad => fail .Invalid { msg: "invalid Avro JSON schema" }
+    }
+    match kind {
+        .Str => {
+            let s = c.as_str() catch { std.json.Bad => fail .Invalid { msg: "bad Avro type string" } }
+            if s == "null" { return .Null }
+            if s == "boolean" { return .Bool }
+            if s == "int" { return .Int }
+            if s == "long" { return .Long }
+            if s == "float" { return .Float }
+            if s == "double" { return .Double }
+            if s == "bytes" { return .Bytes }
+            if s == "string" { return .String }
+            if named.get_cloned_str(s) is .Some(found) {
+                return move found
+            }
+            fail .Invalid { msg: "unknown Avro schema type: $s" }
+        }
+        .Array => {
+            let branches: Vec<AvroSchema> = []
+            let cur = c
+            loop () {
+                let elem_opt = cur.next_elem() catch {
+                    std.json.Bad => fail .Invalid { msg: "bad Avro union" }
+                }
+                let .Some(ec) = elem_opt else { break }
+                branches.push(parse_avro_schema(ec, mut named)?)
+                continue()
+            }
+            .Union { branches: move branches }
+        }
+        .Object => {
+            let ty_c = c.field("type") catch {
+                std.json.Bad => fail .Invalid { msg: "Avro schema object missing type" }
+            }
+            let ty_kind = ty_c.kind() catch {
+                std.json.Bad => fail .Invalid { msg: "bad Avro schema type kind" }
+            }
+            if ty_kind != .Str {
+                return parse_avro_schema(ty_c, mut named)?
+            }
+            let ty = ty_c.as_str() catch { std.json.Bad => fail .Invalid { msg: "bad Avro type" } }
+            if ty == "null" { return .Null }
+            if ty == "boolean" { return .Bool }
+            if ty == "int" { return .Int }
+            if ty == "long" { return .Long }
+            if ty == "float" { return .Float }
+            if ty == "double" { return .Double }
+            if ty == "bytes" { return .Bytes }
+            if ty == "string" { return .String }
+            if ty == "enum" { return .Enum }
+            if ty == "fixed" {
+                let sz = c.u64_or("size", 0u64) catch { std.json.Bad => 0u64 }
+                return .Fixed { size: sz }
+            }
+            if ty == "array" {
+                let ic = c.field("items") catch {
+                    std.json.Bad => fail .Invalid { msg: "Avro array missing items" }
+                }
+                let item_s = parse_avro_schema(ic, mut named)?
+                return .Array { item: Box.new(move item_s) }
+            }
+            if ty == "map" {
+                let vc = c.field("values") catch {
+                    std.json.Bad => fail .Invalid { msg: "Avro map missing values" }
+                }
+                let val_s = parse_avro_schema(vc, mut named)?
+                return .Map { val: Box.new(move val_s) }
+            }
+            if ty == "record" {
+                let fc = c.field("fields") catch {
+                    std.json.Bad => fail .Invalid { msg: "Avro record missing fields" }
+                }
+                let fields: Vec<AvroField> = []
+                let fcur = fc
+                loop () {
+                    let elem_opt = fcur.next_elem() catch {
+                        std.json.Bad => fail .Invalid { msg: "bad Avro record fields" }
+                    }
+                    let .Some(fitem) = elem_opt else { break }
+                    let fname_c = fitem.field("name") catch {
+                        std.json.Bad => fail .Invalid { msg: "Avro field missing name" }
+                    }
+                    let fname = fname_c.as_str() catch {
+                        std.json.Bad => fail .Invalid { msg: "bad Avro field name" }
+                    }
+                    let ftype_c = fitem.field("type") catch {
+                        std.json.Bad => fail .Invalid { msg: "Avro field missing type" }
+                    }
+                    let fschema = parse_avro_schema(ftype_c, mut named)?
+                    fields.push(AvroField { name: move fname, schema: move fschema })
+                    continue()
+                }
+                let rec = AvroSchema.Record { fields: move fields }
+                if (c.opt_str("name") catch { std.json.Bad => .None }) is .Some(rname) {
+                    named.insert(move rname, rec.clone())
+                }
+                return move rec
+            }
+            fail .Invalid { msg: "unsupported Avro schema object type: $ty" }
+        }
+        _ => fail .Invalid { msg: "unexpected JSON kind in Avro schema" }
+    }
+}
+
+@overflow(wrap)
+pub fn avro_read_zigzag(data: [u8], mut pos: u64) -> i64 fails { AvroError } {
+    let shift: u64 = 0
+    let acc: u64 = 0
+    loop () {
+        if pos >= data.len() || shift >= 64 {
+            fail .Truncated { msg: "truncated Avro varint" }
+        }
+        let b = data[pos]
+        pos += 1
+        acc = acc | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            break
+        }
+        shift += 7
+    }
+    ((acc >> 1).to_i64()) ^ (-((acc & 1u64).to_i64()))
+}
+
+priv fn avro_read_bytes_raw(data: [u8], mut pos: u64) -> Vec<u8> fails { AvroError } {
+    let n = avro_read_zigzag(data, mut pos)?
+    if n < 0 || n.to_u64() > data.len() - pos {
+        fail .Truncated { msg: "truncated Avro bytes" }
+    }
+    let len = n.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(len)
+    out.push_bytes(data[pos..pos + len])
+    pos += len
+    move out
+}
+
+priv fn avro_read_str(data: [u8], mut pos: u64) -> str fails { AvroError } {
+    let n = avro_read_zigzag(data, mut pos)?
+    if n < 0 || n.to_u64() > data.len() - pos {
+        fail .Truncated { msg: "truncated Avro string" }
+    }
+    let len = n.to_u64()
+    let s = std.text.from_utf8_slice(data[pos..pos + len]) catch {
+        std.Malformed => fail .Invalid { msg: "invalid UTF-8 in Avro string" }
+    }
+    pos += len
+    move s
+}
+
+priv fn avro_decode_val(schema: AvroSchema, data: [u8], mut pos: u64) -> AvroVal fails { AvroError } {
+    match schema {
+        .Null => .Null
+        .Bool => {
+            if pos >= data.len() { fail .Truncated { msg: "truncated Avro bool" } }
+            let b = data[pos] != 0u8
+            pos += 1
+            .Bool { v: b }
+        }
+        .Int | .Long | .Enum => {
+            let n = avro_read_zigzag(data, mut pos)?
+            .Int { v: n }
+        }
+        .Float => {
+            if data.len() - pos < 4 { fail .Truncated { msg: "truncated Avro float" } }
+            let bits = std.bytes.load_u32_le(data, pos)
+            pos += 4
+            .Float { v: std.f32.from_bits(bits).to_f64() }
+        }
+        .Double => {
+            if data.len() - pos < 8 { fail .Truncated { msg: "truncated Avro double" } }
+            let bits = std.bytes.load_u64_le(data, pos)
+            pos += 8
+            .Float { v: std.f64.from_bits(bits) }
+        }
+        .Bytes => .Bytes { v: avro_read_bytes_raw(data, mut pos)? }
+        .String => .Str { v: avro_read_str(data, mut pos)? }
+        .Fixed { size } => {
+            if data.len() - pos < size { fail .Truncated { msg: "truncated Avro fixed" } }
+            let out: Vec<u8> = Vec.with_capacity(size)
+            out.push_bytes(data[pos..pos + size])
+            pos += size
+            .Bytes { v: move out }
+        }
+        .Union { branches } => {
+            let bidx = avro_read_zigzag(data, mut pos)?
+            if bidx < 0 || bidx.to_u64() >= branches.len() {
+                fail .Invalid { msg: "invalid Avro union branch index" }
+            }
+            avro_decode_val(branches[bidx.to_u64()], data, mut pos)?
+        }
+        .Array { item } => {
+            let items: Vec<AvroVal> = []
+            loop () {
+                let cnt = avro_read_zigzag(data, mut pos)?
+                if cnt == 0 { break }
+                let real_cnt = if cnt < 0 {
+                    let _block_bytes = avro_read_zigzag(data, mut pos)?
+                    (-cnt).to_u64()
+                } else {
+                    cnt.to_u64()
+                }
+                for _ in 0..real_cnt {
+                    items.push(avro_decode_val(item.view(), data, mut pos)?)
+                }
+                continue()
+            }
+            .Array { items: move items }
+        }
+        .Map { val } => {
+            let items: Vec<AvroVal> = []
+            loop () {
+                let cnt = avro_read_zigzag(data, mut pos)?
+                if cnt == 0 { break }
+                let real_cnt = if cnt < 0 {
+                    let _block_bytes = avro_read_zigzag(data, mut pos)?
+                    (-cnt).to_u64()
+                } else {
+                    cnt.to_u64()
+                }
+                for _ in 0..real_cnt {
+                    let k = avro_read_str(data, mut pos)?
+                    let v = avro_decode_val(val.view(), data, mut pos)?
+                    items.push(.Record { fields: [("key", .Str { v: move k }), ("value", move v)] })
+                }
+                continue()
+            }
+            .Array { items: move items }
+        }
+        .Record { fields } => {
+            let out: Vec<(str, AvroVal)> = Vec.with_capacity(fields.len())
+            for i in 0..fields.len() {
+                let v = avro_decode_val(fields[i].schema, data, mut pos)?
+                out.push((fields[i].name.clone(), move v))
+            }
+            .Record { fields: move out }
+        }
+    }
+}
+
+/// Decodes every record from an Avro Object Container File (`Obj\x01`),
+/// validating the 16-byte sync marker after every block.
+pub fn read_avro_ocf(file: [u8]) -> Vec<AvroVal> fails { AvroError } {
+    if file.len() < 20 || file[0] != 79u8 || file[1] != 98u8 || file[2] != 106u8 || file[3] != 1u8 {
+        fail .Invalid { msg: "invalid Avro OCF magic" }
+    }
+    let pos: u64 = 4
+    let schema_json: Option<str> = .None
+    let codec = "null"
+
+    // Header metadata map<bytes>
+    loop () {
+        let cnt = avro_read_zigzag(file, mut pos)?
+        if cnt == 0 { break }
+        let real_cnt = if cnt < 0 {
+            let _ = avro_read_zigzag(file, mut pos)?
+            (-cnt).to_u64()
+        } else {
+            cnt.to_u64()
+        }
+        for _ in 0..real_cnt {
+            let k = avro_read_str(file, mut pos)?
+            let v_bytes = avro_read_bytes_raw(file, mut pos)?
+            if k == "avro.schema" {
+                let s = std.text.from_utf8_slice(v_bytes.view_of()) catch {
+                    std.Malformed => fail .Invalid { msg: "invalid UTF-8 in avro.schema" }
+                }
+                schema_json = .Some(move s)
+            } else if k == "avro.codec" {
+                let c = std.text.from_utf8_slice(v_bytes.view_of()) catch {
+                    std.Malformed => fail .Invalid { msg: "invalid UTF-8 in avro.codec" }
+                }
+                codec = move c
+            }
+        }
+        continue()
+    }
+
+    if file.len() - pos < 16 {
+        fail .Truncated { msg: "truncated Avro sync marker" }
+    }
+    let sync = file[pos..pos + 16]
+    pos += 16
+
+    let .Some(sjson) = schema_json else {
+        fail .Invalid { msg: "Avro OCF missing avro.schema metadata" }
+    }
+    let sbytes = std.bytes.of_str(sjson)
+    let named: Map<str, AvroSchema> = Map.new()
+    let root_schema = parse_avro_schema(std.json.Cursor.new(sbytes.view_of()), mut named)?
+
+    let records: Vec<AvroVal> = []
+    while pos < file.len() {
+        let obj_cnt = avro_read_zigzag(file, mut pos)?
+        let block_len = avro_read_zigzag(file, mut pos)?
+        if obj_cnt < 0 || block_len < 0 || block_len.to_u64() > file.len() - pos {
+            fail .Truncated { msg: "truncated Avro data block" }
+        }
+        let blen = block_len.to_u64()
+        let raw_block = file[pos..pos + blen]
+        pos += blen
+        if file.len() - pos < 16 {
+            fail .Truncated { msg: "missing trailing Avro sync marker" }
+        }
+        for si in 0..16u64 {
+            if file[pos + si] != sync[si] {
+                fail .Invalid { msg: "Avro block sync marker mismatch" }
+            }
+        }
+        pos += 16
+
+        let decomp: Vec<u8> = if codec == "null" {
+            let tmp: Vec<u8> = []
+            tmp
+        } else if codec == "deflate" {
+            std.compress.deflate.inflate_raw(raw_block, 67_108_864u64) catch {
+                err => fail .Invalid { msg: "Avro deflate failed: ${std.text.show(err)}" }
+            }
+        } else if codec == "zstandard" {
+            std.compress.zstd.decompress(raw_block, 67_108_864u64) catch {
+                err => fail .Invalid { msg: "Avro zstd failed: ${std.text.show(err)}" }
+            }
+        } else {
+            fail .UnsupportedCodec { codec: codec.clone() }
+        }
+        let block_view: [u8] = if codec == "null" { raw_block } else { decomp.view_of() }
+        let bpos: u64 = 0
+        for _ in 0..obj_cnt.to_u64() {
+            records.push(avro_decode_val(root_schema, block_view, mut bpos)?)
+        }
+    }
+    move records
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Avro OCF test helpers & unit tests
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn test_push_zigzag(mut b: std.bytes.Bytes, n: i64) {
+    let u = ((n << 1) ^ (n >> 63)).to_u64()
+    loop () {
+        let byte = (u & 0x7fu64).to_u8()
+        u = u >> 7
+        if u == 0u64 {
+            b.push_byte(byte)
+            break
+        }
+        b.push_byte(byte | 0x80u8)
+        continue()
+    }
+}
+
+pub fn test_push_avro_bytes(mut b: std.bytes.Bytes, data: [u8]) {
+    test_push_zigzag(mut b, data.len().to_i64())
+    b.push_bytes(data)
+}
+
+pub fn test_push_avro_str(mut b: std.bytes.Bytes, s: str) {
+    let sb = std.bytes.of_str(s)
+    test_push_avro_bytes(mut b, sb.view_of())
+}
+
+pub fn test_build_ocf(schema_json: str, codec: str, obj_count: i64, raw_block: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([79u8, 98u8, 106u8, 1u8]) // Obj\x01
+    test_push_zigzag(mut out, 2i64)
+    test_push_avro_str(mut out, "avro.schema")
+    test_push_avro_str(mut out, schema_json)
+    test_push_avro_str(mut out, "avro.codec")
+    test_push_avro_str(mut out, codec)
+    test_push_zigzag(mut out, 0i64)
+    let sync: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    out.push_bytes(sync)
+
+    let encoded_block: Vec<u8> = if codec == "zstandard" {
+        std.compress.zstd.compress(raw_block)
+    } else if codec == "deflate" {
+        // Strip standard 10-byte gzip header + 8-byte trailer to obtain raw RFC 1951 deflate
+        let gz = std.compress.gzip.compress(raw_block)
+        let v: Vec<u8> = []
+        if gz.len() >= 18 {
+            v.push_bytes(gz.view_of()[10..gz.len() - 8])
+        }
+        move v
+    } else {
+        let v: Vec<u8> = []
+        v.push_bytes(raw_block)
+        move v
+    }
+    test_push_zigzag(mut out, obj_count)
+    test_push_zigzag(mut out, encoded_block.len().to_i64())
+    out.push_bytes(encoded_block.view_of())
+    out.push_bytes(sync)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "reads Avro OCF with null, deflate, and zstandard codecs" {
+    let schema = "{\"type\":\"record\",\"name\":\"row\",\"fields\":[{\"name\":\"path\",\"type\":\"string\"},{\"name\":\"count\",\"type\":\"long\"},{\"name\":\"note\",\"type\":[\"null\",\"string\"]}]}"
+    let blk = std.bytes.Bytes.new()
+    test_push_avro_str(mut blk, "s3://warehouse/data/part-0.parquet")
+    test_push_zigzag(mut blk, 42_000i64)
+    test_push_zigzag(mut blk, 1i64) // union branch 1 = string
+    test_push_avro_str(mut blk, "hello")
+
+    test_push_avro_str(mut blk, "s3://warehouse/data/part-1.parquet")
+    test_push_zigzag(mut blk, -7i64)
+    test_push_zigzag(mut blk, 0i64) // union branch 0 = null
+
+    let codecs: [str; 3] = ["null", "deflate", "zstandard"]
+    for ci in 0..3u64 {
+        let ocf = test_build_ocf(schema, codecs[ci], 2i64, blk.view_of())
+        let recs = read_avro_ocf(ocf.view_of())?
+        assert recs.len() == 2
+        let .Record { fields: f0 } = recs[0] else { assert false; return }
+        assert avro_rec_str(f0.view_of(), "path") == .Some("s3://warehouse/data/part-0.parquet")
+        assert avro_rec_i64(f0.view_of(), "count") == .Some(42_000i64)
+        assert avro_rec_str(f0.view_of(), "note") == .Some("hello")
+        let .Record { fields: f1 } = recs[1] else { assert false; return }
+        assert avro_rec_str(f1.view_of(), "path") == .Some("s3://warehouse/data/part-1.parquet")
+        assert avro_rec_i64(f1.view_of(), "count") == .Some(-7i64)
+        assert avro_rec_str(f1.view_of(), "note") == .None
+    }
+}
+
+test "rejects bad Avro magic and sync mismatch" {
+    let bad = try read_avro_ocf([0u8, 1u8, 2u8, 3u8])
+    assert bad is .Err(_)
+
+    let schema = "{\"type\":\"record\",\"name\":\"r\",\"fields\":[{\"name\":\"x\",\"type\":\"int\"}]}"
+    let blk = std.bytes.Bytes.new()
+    test_push_zigzag(mut blk, 9i64)
+    let ocf = test_build_ocf(schema, "null", 1i64, blk.view_of())
+    ocf[ocf.len() - 1] = ocf[ocf.len() - 1] ^ 0xFFu8 // corrupt trailing sync byte
+    let res = try read_avro_ocf(ocf.view_of())
+    assert res is .Err(_)
+}

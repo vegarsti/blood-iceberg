@@ -1,0 +1,175 @@
+namespace blood_iceberg.http_s3;
+
+// Safe, zero-`unsafe` Blood bindings over audited `libcurl` HTTPS + AWS SigV4
+// HTTP/2 `curl_multi` transport (`c/iceberg_curl.c`).
+
+extern service IcebergHttp {
+    fn last_error(mut out: [u8]) -> i64 = "bi_last_error";
+    fn http_get(
+        url: [u8],
+        bearer: [u8],
+        extra_hdr: [u8],
+        mut out_body: [u8],
+        mut out_written: i64,
+    ) -> i32 = "bi_http_get";
+    fn s3_get_alloc(
+        url: [u8],
+        access_key: [u8],
+        secret_key: [u8],
+        session_token: [u8],
+        aws_region: [u8],
+        mut out_http_status: i32,
+        mut out_size: i64,
+    ) -> i64 = "bi_s3_get_alloc";
+    fn s3_get_copy_and_free(handle_id: i64, mut out_buf: [u8]) -> i64 = "bi_s3_get_copy_and_free";
+    fn s3_get_batch_new(max_concurrency: i32) -> i64 = "bi_s3_get_batch_new";
+    fn s3_get_batch_enqueue(
+        batch_id: i64,
+        url: [u8],
+        access_key: [u8],
+        secret_key: [u8],
+        session_token: [u8],
+        aws_region: [u8],
+    ) -> i64 = "bi_s3_get_batch_enqueue";
+    fn s3_get_batch_run(batch_id: i64) -> i32 = "bi_s3_get_batch_run";
+    fn s3_get_batch_status(batch_id: i64, idx: i64, mut out_size: i64) -> i32 = "bi_s3_get_batch_status";
+    fn s3_get_batch_copy_and_release(batch_id: i64, idx: i64, mut out_buf: [u8]) -> i64 = "bi_s3_get_batch_copy_and_release";
+    fn s3_get_batch_free(batch_id: i64) = "bi_s3_get_batch_free";
+}
+
+fn read_last_error() -> str needs { IcebergHttp } {
+    let buf: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+    let n = IcebergHttp.last_error(mut buf.items.slice_mut(0, 4096))
+    if n <= 0 {
+        return "unknown libcurl error"
+    }
+    let len = n.to_u64()
+    std.text.from_utf8_slice(buf.view_of()[0..len]) catch {
+        std.Malformed => "invalid utf-8 in libcurl error"
+    }
+}
+
+pub fn http_get_text(
+    url: str,
+    bearer: str,
+    extra_hdr: str,
+) -> (i32, str) needs { IcebergHttp } {
+    let u = std.bytes.of_str(url)
+    let b = std.bytes.of_str(bearer)
+    let eh = std.bytes.of_str(extra_hdr)
+    let cap: u64 = 1_048_576
+    let buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+    let written: i64 = 0
+    let status = IcebergHttp.http_get(
+        u.view_of(),
+        b.view_of(),
+        eh.view_of(),
+        mut buf.items.slice_mut(0, cap),
+        mut written,
+    )
+    if status < 0 {
+        return (-1, read_last_error())
+    }
+    if written < 0 {
+        let needed = (-written).to_u64() + 1024u64
+        let big: Vec<u8> = Vec.filled<u8>(needed, 0u8)
+        let w2: i64 = 0
+        let st2 = IcebergHttp.http_get(
+            u.view_of(),
+            b.view_of(),
+            eh.view_of(),
+            mut big.items.slice_mut(0, needed),
+            mut w2,
+        )
+        if st2 < 0 {
+            return (-1, read_last_error())
+        }
+        let len2 = if w2 < 0 { needed } else { w2.to_u64() }
+        let t2 = std.text.from_utf8_slice(big.view_of()[0..len2]) catch {
+            std.Malformed => "non-utf8 http response"
+        }
+        return (st2, move t2)
+    }
+    let len = written.to_u64()
+    let text = std.text.from_utf8_slice(buf.view_of()[0..len]) catch {
+        std.Malformed => "non-utf8 http response"
+    }
+    (status, move text)
+}
+
+pub struct S3GetArgs {
+    pub url: str
+    pub access_key: str
+    pub secret_key: str
+    pub session_token: str
+    pub aws_region: str
+}
+
+pub fn s3_get_bytes(args: S3GetArgs) -> Vec<u8> needs { IcebergHttp } fails { blood_iceberg.catalog.IcebergError } {
+    let u = std.bytes.of_str(args.url)
+    let ak = std.bytes.of_str(args.access_key)
+    let sk = std.bytes.of_str(args.secret_key)
+    let st = std.bytes.of_str(args.session_token)
+    let rg = std.bytes.of_str(args.aws_region)
+    let http_status: i32 = -1
+    let size: i64 = 0
+    let hid = IcebergHttp.s3_get_alloc(
+        u.view_of(),
+        ak.view_of(),
+        sk.view_of(),
+        st.view_of(),
+        rg.view_of(),
+        mut http_status,
+        mut size,
+    )
+    if hid <= 0 {
+        fail .Http { status: http_status, msg: read_last_error() }
+    }
+    let n: u64 = if size < 0 { 0u64 } else { size.to_u64() }
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let _ = IcebergHttp.s3_get_copy_and_free(hid, mut out.items.slice_mut(0, n))
+    move out
+}
+
+/// Linear-typed connection-pooled HTTP/2 `curl_multi` S3/R2 SigV4 GET batch.
+pub linear struct S3GetBatch {
+    priv id: i64
+}
+
+pub fn S3GetBatch.new(max_concurrency: i32) -> S3GetBatch needs { IcebergHttp } fails { blood_iceberg.catalog.IcebergError } {
+    let id = IcebergHttp.s3_get_batch_new(max_concurrency)
+    if id <= 0 {
+        fail .Http { status: -1, msg: read_last_error() }
+    }
+    S3GetBatch { id }
+}
+
+pub fn S3GetBatch.enqueue(batch: S3GetBatch, args: S3GetArgs) -> i64 needs { IcebergHttp } {
+    let u = std.bytes.of_str(args.url)
+    let ak = std.bytes.of_str(args.access_key)
+    let sk = std.bytes.of_str(args.secret_key)
+    let st = std.bytes.of_str(args.session_token)
+    let rg = std.bytes.of_str(args.aws_region)
+    IcebergHttp.s3_get_batch_enqueue(batch.id, u.view_of(), ak.view_of(), sk.view_of(), st.view_of(), rg.view_of())
+}
+
+pub fn S3GetBatch.run(batch: S3GetBatch) -> i32 needs { IcebergHttp } {
+    IcebergHttp.s3_get_batch_run(batch.id)
+}
+
+pub fn S3GetBatch.take_item(batch: S3GetBatch, idx: i64) -> (i32, Vec<u8>) needs { IcebergHttp } {
+    let sz: i64 = 0
+    let st = IcebergHttp.s3_get_batch_status(batch.id, idx, mut sz)
+    if st < 200 || st >= 300 || sz <= 0 {
+        return (st, [])
+    }
+    let n = sz.to_u64()
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let _ = IcebergHttp.s3_get_batch_copy_and_release(batch.id, idx, mut out.items.slice_mut(0, n))
+    (st, move out)
+}
+
+pub fn S3GetBatch.close(move batch: S3GetBatch) needs { IcebergHttp } {
+    let S3GetBatch { id } = move batch
+    IcebergHttp.s3_get_batch_free(id)
+}
