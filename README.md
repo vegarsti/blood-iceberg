@@ -2,7 +2,7 @@
 
 A standalone [Apache Iceberg](https://iceberg.apache.org/) REST Catalog client and schema-driven Avro OCF reader written in [Blood](https://blood-lang.org/), with zero Python, zero JVM, and zero DuckDB. Links only audited `libcurl` for outbound HTTPS/TLS and HTTP/2 AWS SigV4 streaming.
 
-> **Experimental:** [Blood](https://github.com/anomalyco/blood) is early pre-alpha (`v0.0.25`). Expect rough edges and breaking changes.
+> **Experimental:** [Blood](https://github.com/anomalyco/blood) is early pre-alpha (`v0.0.28`). Expect rough edges and breaking changes.
 
 ## Features
 
@@ -73,7 +73,7 @@ blood_iceberg.client.stream_data_files(
 
 ## Building & Testing
 
-Requires [Blood](https://blood-lang.org/) (`v0.0.25+`), `clang`, and `libcurl` (`libcurl4-openssl-dev` on Ubuntu/Debian; `curl` via Homebrew or Xcode SDK on macOS):
+Requires [Blood](https://blood-lang.org/) (`v0.0.28+`), `clang`, and `libcurl` (`libcurl4-openssl-dev` on Ubuntu/Debian; `curl` via Homebrew or Xcode SDK on macOS):
 
 ```sh
 blood load .
